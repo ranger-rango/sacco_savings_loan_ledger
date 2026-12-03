@@ -1,0 +1,5 @@
+target/
+dependency-reduced-pom.xml
+config/conf.xml
+config/db.properties
+.DS_Store
