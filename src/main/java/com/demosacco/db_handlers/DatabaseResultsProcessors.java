@@ -25,7 +25,13 @@ public class DatabaseResultsProcessors
             Map<String, Object> recordMap = new HashMap<>();
             for (int i = 1; i <= cols; i++)
             {
-                recordMap.put(resultSetMetaData.getColumnLabel(i), resultSet.getObject(i));
+                Object value = resultSet.getObject(i);
+                if (value instanceof org.postgresql.util.PGobject pgObject)
+                {
+                    // custom types such as enums: expose the plain text value
+                    value = pgObject.getValue();
+                }
+                recordMap.put(resultSetMetaData.getColumnLabel(i), value);
             }
             recordsMap.put(j, recordMap);
             j++;

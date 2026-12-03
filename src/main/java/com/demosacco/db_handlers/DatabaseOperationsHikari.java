@@ -10,22 +10,29 @@ import java.util.Map;
 
 public class DatabaseOperationsHikari
 {
-    public static void dbInsert()
-    {}
-
-    public static void dbFetch()
-    {}
-
-    public static Map<Integer, Map<String, Object>> runDbQuery(String sql, List<Object> sqlParams) throws SQLException, Exception
+    @FunctionalInterface
+    public interface TransactionWork<T>
     {
-        Connection connection = DatabaseConnectionsHikari.getDbDataSource().getConnection();
-        ResultSet resultSet = null;
-        Map<Integer, Map<String, Object>> result = new HashMap<>();
-        Integer updateCount = 0;
-        try
+        T run(Connection connection) throws Exception;
+    }
+
+    /**
+     * Runs a single statement in its own transaction. Any SQL error is rolled back and re-thrown,
+     * so callers can tell a failed write from an empty result.
+     */
+    public static Map<Integer, Map<String, Object>> runDbQuery(String sql, List<Object> sqlParams) throws Exception
+    {
+        return inTransaction(connection -> runDbQuery(connection, sql, sqlParams));
+    }
+
+    /**
+     * Runs a statement on a caller-supplied connection without committing, so several statements
+     * can share one transaction (see {@link #inTransaction}).
+     */
+    public static Map<Integer, Map<String, Object>> runDbQuery(Connection connection, String sql, List<Object> sqlParams) throws SQLException
+    {
+        try (PreparedStatement pstmt = connection.prepareStatement(sql))
         {
-            connection.setAutoCommit(false);
-            PreparedStatement pstmt = connection.prepareStatement(sql, ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY);
             for (int i = 0; i < sqlParams.size(); i++)
             {
                 pstmt.setObject(i + 1, sqlParams.get(i));
@@ -33,33 +40,53 @@ public class DatabaseOperationsHikari
             boolean hasResultSet = pstmt.execute();
             if (hasResultSet)
             {
-                resultSet = pstmt.getResultSet();
-                result = DatabaseResultsProcessors.resultSetMapper(resultSet, connection);
+                try (ResultSet resultSet = pstmt.getResultSet())
+                {
+                    return DatabaseResultsProcessors.resultSetMapper(resultSet, connection);
+                }
             }
-            else
-            {
-                updateCount = pstmt.getUpdateCount();
-                Map<String, Object> resultDescpription = new HashMap<>();
-                resultDescpription.put("status", "insert query successful. " + "INSERT:" + updateCount);
-                result.put(1, resultDescpription);
-            }
-            connection.commit();
+            int updateCount = pstmt.getUpdateCount();
+            Map<Integer, Map<String, Object>> result = new HashMap<>();
+            Map<String, Object> resultDescription = new HashMap<>();
+            resultDescription.put("status", "insert query successful. " + "INSERT:" + updateCount);
+            resultDescription.put("update_count", updateCount);
+            result.put(1, resultDescription);
+            return result;
         }
-        catch (SQLException e)
+        catch (com.fasterxml.jackson.core.JsonProcessingException e)
         {
-            connection.rollback();
-            e.printStackTrace();
+            throw new SQLException(e);
         }
-        finally
-        {
-            if (resultSet != null)
-            {
-                resultSet.close();
-            }
-            connection.close();
-        }
-
-        return result;
     }
-    
+
+    /**
+     * Runs the work in one database transaction: commits if it returns, rolls back and re-throws if it throws.
+     */
+    public static <T> T inTransaction(TransactionWork<T> work) throws Exception
+    {
+        try (Connection connection = DatabaseConnectionsHikari.getDbDataSource().getConnection())
+        {
+            connection.setAutoCommit(false);
+            try
+            {
+                T result = work.run(connection);
+                connection.commit();
+                return result;
+            }
+            catch (Exception e)
+            {
+                connection.rollback();
+                throw e;
+            }
+        }
+    }
+
+    public static int updateCount(Map<Integer, Map<String, Object>> result)
+    {
+        if (result == null || result.get(1) == null || result.get(1).get("update_count") == null)
+        {
+            return 0;
+        }
+        return (Integer) result.get(1).get("update_count");
+    }
 }

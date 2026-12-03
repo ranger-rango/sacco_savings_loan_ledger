@@ -4,7 +4,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
-import com.demosacco.db_handlers.DatabaseWriteConfig;
 import com.demosacco.jobs.InstallmentChecker;
 import com.demosacco.jobs.ProcessLoans;
 import com.demosacco.rest.RestApiServer;
@@ -12,10 +11,6 @@ import com.demosacco.rest.RestApiServer;
 public class Main
 {
     public static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(5);
-    static
-    {
-        DatabaseWriteConfig.writeDbProperties();
-    }
 
     public static void runJobs()
     {

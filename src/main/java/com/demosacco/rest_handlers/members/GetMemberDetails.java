@@ -7,13 +7,15 @@ import java.util.Map;
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
 import com.demosacco.db_handlers.DatabaseResultsProcessors;
 import com.demosacco.rest_handlers.user_access_mgmt.auth.Attachments;
+import com.demosacco.utils.ApiException;
+import com.demosacco.utils.ApiResponse;
 import com.demosacco.utils.EndpointProps;
+import com.demosacco.utils.Validators;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
-import io.undertow.util.Headers;
 
-@EndpointProps (prefixPath = "/get-member-details", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER", "ADMIN_USER"})
+@EndpointProps (prefixPath = "/get-member-details", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER"})
 public class GetMemberDetails implements HttpHandler
 {
     @Override
@@ -21,24 +23,13 @@ public class GetMemberDetails implements HttpHandler
     {
         // HashMap<String, String> requestBody = GetRequestBody.getRequestBody(httpServerExchange);
         HashMap<String, String> requestBody = httpServerExchange.getAttachment(Attachments.REQUEST_BODY).requestBody();
-        String response = "";
-        if (requestBody != null && !requestBody.isEmpty())
-        {
-            response = getMemberDetails(requestBody);
-        }
-        else
-        {
-            response = "{\"status\": \"An error Occurred. Please Try Again\"}";
-        }
-        httpServerExchange.setStatusCode(200);
-        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-        httpServerExchange.getResponseSender().send(response);
+        ApiResponse.sendJson(httpServerExchange, 200, getMemberDetails(requestBody));
     }
 
     public static String getMemberDetails(HashMap<String, String> requestBody) throws Exception
     {
         String response = "";
-        Integer memberNo = Integer.valueOf(requestBody.get("member_no"));
+        int memberNo = Validators.requirePositiveInt(requestBody, "member_no");
         String sql = """
                 SELECT member_no, national_id, email_address, phone_number, first_name, middle_name, surname, date_created AS date_joined
                 FROM members
@@ -46,6 +37,10 @@ public class GetMemberDetails implements HttpHandler
                 """;
         List<Object> sqlParams = List.of(memberNo);
         Map<Integer, Map<String, Object>> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
+        if (resultMap.isEmpty())
+        {
+            throw new ApiException(404, "Member " + memberNo + " not found");
+        }
         response = DatabaseResultsProcessors.processResultsToJson(resultMap);
         return response;
     }

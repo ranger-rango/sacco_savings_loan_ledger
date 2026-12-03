@@ -1,464 +1,219 @@
 package com.demosacco.rest_handlers.loans;
 
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
+import com.demosacco.jobs.ProcessLoans;
 import com.demosacco.rest_handlers.accounts.GetAccounts;
-import com.demosacco.rest_handlers.accounts.utils.AccountCodes;
 import com.demosacco.rest_handlers.cbs.WriteLedger;
 import com.demosacco.rest_handlers.user_access_mgmt.auth.Attachments;
+import com.demosacco.utils.ApiException;
+import com.demosacco.utils.ApiResponse;
 import com.demosacco.utils.EndpointProps;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.demosacco.utils.Validators;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
-import io.undertow.util.Headers;
 
-@EndpointProps (prefixPath = "/loan-repayment", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER"})
+/**
+ * Repays a loan from cash (the incoming clearing account) or from the member's own savings ("source_account").
+ * The amount goes to outstanding penalties first, then to installments in due-date order (interest, then principal).
+ * Cash left over once the loan is fully repaid is deposited to the member's savings. All in one transaction.
+ */
+@EndpointProps (prefixPath = "/loan-repayment", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER"})
 public class RepayLoan implements HttpHandler
 {
     public void handleRequest(HttpServerExchange httpServerExchange) throws Exception
     {
-        // HashMap<String, String> requestBody = GetRequestBody.getRequestBody(httpServerExchange);
         HashMap<String, String> requestBody = httpServerExchange.getAttachment(Attachments.REQUEST_BODY).requestBody();
-        String response = "";
-        if (requestBody != null && !requestBody.isEmpty())
-        {
-            response = repayLoan(requestBody);
-        }
-        else
-        {
-            response = "{\"status\": \"An error Occurred. Please Try Again\"}";
-        }
-        httpServerExchange.setStatusCode(200);
-        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-        httpServerExchange.getResponseSender().send(response);
+        ApiResponse.sendJson(httpServerExchange, 200, repayLoan(requestBody));
     }
 
-    public static String repayLoan(HashMap<String, String> requestBody) throws Exception
+    public static Map<String, Object> repayLoan(HashMap<String, String> requestBody) throws Exception
     {
-        String loanAccountNumber = requestBody.get("account_no");
-        Double transactionAmount = Double.parseDouble(requestBody.get("amount"));
-        HashMap<String, String> responseMap = new HashMap<>();
-        String transactionReference = requestBody.get("transaction_reference");
-        String transactionCategory = requestBody.get("transaction_category");
-        String memberNumber = requestBody.get("member_no");
+        int memberNumber = Validators.requirePositiveInt(requestBody, "member_no");
+        String loanAccountNumber = Validators.requireText(requestBody, "account_no");
+        BigDecimal transactionAmount = Validators.requireAmount(requestBody, "amount");
+        String transactionReference = Validators.requireText(requestBody, "transaction_reference");
         String srcAccount = requestBody.get("source_account");
-        String sourceAccount = (srcAccount != null && !srcAccount.isEmpty()) ? srcAccount : null;
-        String debittingAccountNumber = (sourceAccount != null) ? sourceAccount : GetAccounts.getBankClearingAccountIncoming();
-        if (isLoanStatusActive(loanAccountNumber))
+        String sourceAccount = (srcAccount != null && !srcAccount.isBlank()) ? srcAccount.trim() : null;
+
+        return DatabaseOperationsHikari.inTransaction(connection ->
         {
-            transactionAmount = payPenalties(loanAccountNumber, transactionAmount, debittingAccountNumber, transactionReference, transactionCategory);
-            while (transactionAmount > 0)
+            Map<String, Object> loan = lockActiveLoan(connection, memberNumber, loanAccountNumber);
+            WriteLedger.claimTransactionReference(connection, transactionReference);
+            String debitAccount = resolveDebitAccount(connection, memberNumber, sourceAccount);
+
+            Map<String, BigDecimal> paid = new LinkedHashMap<>();
+            BigDecimal remaining = payPenalties(connection, loanAccountNumber, transactionAmount, debitAccount, transactionReference, paid);
+            remaining = payInstallments(connection, loanAccountNumber, remaining, debitAccount, transactionReference, paid);
+
+            BigDecimal toSavings = BigDecimal.ZERO.setScale(2);
+            if (remaining.signum() > 0 && sourceAccount == null)
             {
-                transactionAmount = payLoanInstallment(memberNumber, loanAccountNumber, transactionAmount, debittingAccountNumber, transactionReference, transactionCategory);
+                String savingsAccount = GetAccounts.getAccountNumber(connection, String.valueOf(memberNumber), "SAVINGS");
+                if (savingsAccount.isEmpty())
+                {
+                    throw new ApiException(422, "Amount exceeds the loan balance and the member has no savings account for the excess");
+                }
+                WriteLedger.writeTransaction(connection, transactionReference, "DEPOSIT", debitAccount, savingsAccount, remaining);
+                toSavings = remaining;
             }
-            responseMap.put("status", "SUCCESS");
-        }
-        else
-        {
-            responseMap.put("status", "ERROR");
-            responseMap.put("err_msg", "LOAN IS NOT ACTIVE");
-        }
-        ObjectMapper mapper = new ObjectMapper();
-        return mapper.writeValueAsString(responseMap);
+
+            Map<String, Object> loanAfter = DatabaseOperationsHikari.runDbQuery(connection,
+                "SELECT loan_balance, loan_status FROM loans WHERE loan_account_no = ?", List.of(loanAccountNumber)).get(1);
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("status", "SUCCESS");
+            response.put("transaction_reference", transactionReference);
+            response.put("loan_account_no", loan.get("loan_account_no"));
+            response.put("amount_received", transactionAmount);
+            response.put("penalties_paid", paid.getOrDefault("penalties", BigDecimal.ZERO.setScale(2)));
+            response.put("interest_paid", paid.getOrDefault("interest", BigDecimal.ZERO.setScale(2)));
+            response.put("principal_paid", paid.getOrDefault("principal", BigDecimal.ZERO.setScale(2)));
+            response.put("deposited_to_savings", toSavings);
+            response.put("unused_amount", sourceAccount == null ? BigDecimal.ZERO.setScale(2) : remaining);
+            response.put("loan_balance", loanAfter.get("loan_balance"));
+            response.put("loan_status", loanAfter.get("loan_status"));
+            return response;
+        });
     }
 
-    public static Double payPenalties(String loanAccountNumber, Double transactionAmount, String debittingAccountNumber, String transactionReference, String transactionCategory)
+    /** Locks the member's loan row; 404 if it isn't theirs, 422 if it isn't ACTIVE. */
+    static Map<String, Object> lockActiveLoan(Connection connection, int memberNumber, String loanAccountNumber) throws SQLException
     {
-        String sql = """
-                SELECT p.penalty_id, p.installment_id, p.amount, p.status
+        Map<String, Object> loan = DatabaseOperationsHikari.runDbQuery(connection, """
+                SELECT loan_account_no, loan_status, loan_balance, product_id, disbursement_date
+                FROM loans
+                WHERE loan_account_no = ? AND member_no = ?
+                FOR UPDATE
+                """, List.of(loanAccountNumber, memberNumber)).get(1);
+        if (loan == null)
+        {
+            throw new ApiException(404, "Loan " + loanAccountNumber + " not found for member " + memberNumber);
+        }
+        if (!"ACTIVE".equals(String.valueOf(loan.get("loan_status"))))
+        {
+            throw new ApiException(422, "Loan is not active (status " + loan.get("loan_status") + ")");
+        }
+        return loan;
+    }
+
+    /** The member's own savings account if a source account was given, otherwise the incoming cash clearing account. */
+    static String resolveDebitAccount(Connection connection, int memberNumber, String sourceAccount) throws SQLException
+    {
+        if (sourceAccount == null)
+        {
+            return GetAccounts.getBankClearingAccountIncoming(connection);
+        }
+        Map<String, Object> account = GetAccounts.requireMemberAccount(connection, memberNumber, sourceAccount);
+        if (!"SAVINGS".equals(String.valueOf(account.get("account_type"))))
+        {
+            throw new ApiException(400, "source_account must be one of the member's savings accounts");
+        }
+        return sourceAccount;
+    }
+
+    static BigDecimal payPenalties(Connection connection, String loanAccountNumber, BigDecimal available, String debitAccount,
+        String transactionReference, Map<String, BigDecimal> paid) throws SQLException
+    {
+        Map<Integer, Map<String, Object>> penalties = DatabaseOperationsHikari.runDbQuery(connection, """
+                SELECT p.penalty_id, p.amount
                 FROM penalties p
                 JOIN loans_schedule ls ON ls.installment_id = p.installment_id
-                WHERE (status = 'PENDING' OR status = 'PARTIAL') AND ls.loan_account_no = ?
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        Double[] amountAfterPenaltyWrapper = { transactionAmount };
-        try
+                WHERE p.status IN ('PENDING', 'PARTIAL') AND ls.loan_account_no = ?
+                ORDER BY p.date_created, p.id
+                FOR UPDATE OF p
+                """, List.of(loanAccountNumber));
+        BigDecimal remaining = available;
+        for (int i = 1; i <= penalties.size() && remaining.signum() > 0; i++)
         {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            resultsMap.forEach((key, value) -> 
-                {
-                    Map<String, Object> penalty = value;
-                    String status = "PENDING";
-                    Double penaltyAmount = (Double) penalty.get("amount");
-                    Double availablePenaltyAmount;
-                    if (amountAfterPenaltyWrapper[0] > penaltyAmount && amountAfterPenaltyWrapper[0] > 0)
-                    {
-                        availablePenaltyAmount = penaltyAmount;
-                        status = "PAID";
-                    }
-                    else if (amountAfterPenaltyWrapper[0] < penaltyAmount && amountAfterPenaltyWrapper[0] > 0)
-                    {
-                        availablePenaltyAmount = amountAfterPenaltyWrapper[0];
-                        status = "PARTIAL";
-                    }
-                    else
-                    {
-                        availablePenaltyAmount = 0.00;
-                    }
-                    // pay the penalty 
-                    HashMap<String, String> debitBankTransaction = new HashMap<>()
-                    {{
-                        put("transaction_reference", transactionReference);
-                        put("account_number", debittingAccountNumber);
-                        put("transaction_category", "PENALTY");
-                        put("debit_amount", String.valueOf(availablePenaltyAmount));
-                        put("credit_amount", String.valueOf(0.00));
-                    }};
-
-                    HashMap<String, String> creditLoanTransaction = new HashMap<>()
-                    {{
-                        put("transaction_reference", transactionReference);
-                        put("account_number", GetAccounts.getExpenseBankAccount());
-                        put("transaction_category", "PENALTY");
-                        put("debit_amount", String.valueOf(0.00));
-                        put("credit_amount", String.valueOf(availablePenaltyAmount));
-                    }};
-                    Integer transactionCount = 0;
-                    if (availablePenaltyAmount > 0)
-                    {
-                        try
-                        {
-                            String strWriteTransaction = WriteLedger.writeTransaction(debitBankTransaction, creditLoanTransaction);
-                            ObjectMapper objectMapper = new ObjectMapper();
-                            JsonNode jsonNode = objectMapper.readTree(strWriteTransaction);
-                            String writeStatus = jsonNode.get("status").asText();
-                            transactionCount = Integer.parseInt(writeStatus.substring(writeStatus.indexOf(":") + 1));
-                        }
-                        catch (Exception e)
-                        {
-                            e.printStackTrace();
-                        }
-                    }
-                    if (transactionCount > 0)
-                    {
-                        amountAfterPenaltyWrapper[0] -= availablePenaltyAmount;
-                        String updatePenaltiesSql = """
-                                UPDATE penalties
-                                SET
-                                    status = ?,
-                                    date_modified = NOW()
-                                WHERE penalty_id = ?
-                                """;
-                        List<Object> updatePenaltiesSqlParams = List.of(status, String.valueOf(penalty.get("penalty_id")));
-                        tryUpdatePenalty(updatePenaltiesSql, updatePenaltiesSqlParams);
-                    }
-
-                }
-            );
+            Map<String, Object> penalty = penalties.get(i);
+            BigDecimal outstanding = Validators.toMoney(penalty.get("amount"));
+            BigDecimal payment = remaining.min(outstanding);
+            if (payment.signum() <= 0)
+            {
+                continue;
+            }
+            // NOTE: penalty income is credited to the bank expense account (BE-001), as in the original design.
+            WriteLedger.writeTransaction(connection, transactionReference, "PENALTY", debitAccount,
+                GetAccounts.getExpenseBankAccount(connection), payment);
+            // penalties.amount holds the amount still outstanding
+            DatabaseOperationsHikari.runDbQuery(connection, """
+                    UPDATE penalties
+                    SET amount = amount - ?,
+                        status = CASE WHEN amount - ? <= 0 THEN 'PAID' ELSE 'PARTIAL' END::loan_penalty_status_enum,
+                        date_modified = NOW()
+                    WHERE penalty_id = ?
+                    """, List.of(payment, payment, String.valueOf(penalty.get("penalty_id"))));
+            remaining = remaining.subtract(payment);
+            paid.merge("penalties", payment, BigDecimal::add);
         }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return amountAfterPenaltyWrapper[0];
-    }
-    
-    public static boolean tryUpdatePenalty(String sql, List<Object> sqlParams)
-    {
-        Integer updateCount = 0;
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            Map<String, Object> resultMap = resultsMap.get(1);
-            String updateStatus = String.valueOf(resultMap.get("status"));
-            updateCount = Integer.parseInt(updateStatus.substring(updateStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (updateCount > 1);
+        return remaining;
     }
 
-    public static Double payLoanInstallment(String memberNumber, String loanAccountNumber, Double transactionAmount, String debittingAccountNumber, String transactionReference, String transactionCategory)
+    static BigDecimal payInstallments(Connection connection, String loanAccountNumber, BigDecimal available, String debitAccount,
+        String transactionReference, Map<String, BigDecimal> paid) throws SQLException
     {
-        Double[] availableAmount = { transactionAmount };
-        String interestAccountCode = AccountCodes.INTEREST_ACCOUNT.getCode();
-        String interestAccount = interestAccountCode + ":" + loanAccountNumber;
-        String sql = """
-                SELECT installment_id, loan_account_no, principal_amount, interest_amount, total_installment, status
+        Map<Integer, Map<String, Object>> installments = DatabaseOperationsHikari.runDbQuery(connection, """
+                SELECT installment_id, principal_amount, interest_amount, status
                 FROM loans_schedule
-                WHERE loan_account_no = ? AND (status = 'PENDING' OR status = 'PARTIAL' OR status = 'OVERDUE')
-                ORDER BY due_date ASC
-                LIMIT 1;
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        Double interestAmount = 0.00;
-        Double principalAmount = 0.00;
-        // Double totalInstallment = 0.00;
-        try
+                WHERE loan_account_no = ? AND status IN ('PENDING', 'PARTIAL', 'OVERDUE')
+                ORDER BY due_date ASC, id ASC
+                FOR UPDATE
+                """, List.of(loanAccountNumber));
+        String interestAccount = ProcessLoans.interestAccountNumber(loanAccountNumber);
+        BigDecimal remaining = available;
+        for (int i = 1; i <= installments.size() && remaining.signum() > 0; i++)
         {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            if (resultsMap != null && !resultsMap.isEmpty())
+            Map<String, Object> installment = installments.get(i);
+            String installmentId = String.valueOf(installment.get("installment_id"));
+
+            BigDecimal interestPayment = remaining.min(Validators.toMoney(installment.get("interest_amount")));
+            if (interestPayment.signum() > 0)
             {
-                Map<String, Object> installmentMap = resultsMap.get(1);
-                interestAmount = (Double) installmentMap.get("interest_amount");
-                principalAmount = (Double) installmentMap.get("principal_amount");
-                // totalInstallment = (Double) installmentMap.get("total_installment");
-                if (availableAmount[0] > 0.00)
-                {
-                    Double utilInstallmentAmount = (availableAmount[0] < interestAmount) ? availableAmount[0] : interestAmount;
-                    if (payInterest(interestAccount, utilInstallmentAmount, debittingAccountNumber, transactionReference, transactionCategory))
-                    {
-                        availableAmount[0] -= utilInstallmentAmount;
-                        tryUpdateInterest(String.valueOf(installmentMap.get("installment_id")), utilInstallmentAmount);
-                    }
-                }
-
-                if (availableAmount[0] > 0.00)
-                {
-                    Double utilPrincipalAmount = (availableAmount[0] < principalAmount) ? availableAmount[0] : principalAmount;
-                    if (payPrinciple(loanAccountNumber, utilPrincipalAmount, debittingAccountNumber, transactionReference, transactionCategory))
-                    {
-                        availableAmount[0] -= utilPrincipalAmount;
-                        tryUpdatePrincipal(String.valueOf(installmentMap.get("installment_id")), utilPrincipalAmount);
-                        tryUpdateLoans(loanAccountNumber, utilPrincipalAmount);
-                    } 
-                }
+                WriteLedger.writeTransaction(connection, transactionReference, "LOAN_INTEREST", debitAccount, interestAccount, interestPayment);
+                remaining = remaining.subtract(interestPayment);
+                paid.merge("interest", interestPayment, BigDecimal::add);
             }
-            else
+
+            BigDecimal principalPayment = remaining.min(Validators.toMoney(installment.get("principal_amount")));
+            if (principalPayment.signum() > 0)
             {
-                if (availableAmount[0] > 0)
-                {
-                    depositToSavings(memberNumber, availableAmount[0], debittingAccountNumber, transactionReference, transactionCategory);
-                }
+                WriteLedger.writeTransaction(connection, transactionReference, "LOAN_REPAYMENT", debitAccount, loanAccountNumber, principalPayment);
+                remaining = remaining.subtract(principalPayment);
+                paid.merge("principal", principalPayment, BigDecimal::add);
+                DatabaseOperationsHikari.runDbQuery(connection, """
+                        UPDATE loans
+                        SET loan_balance = loan_balance - ?,
+                            loan_status = CASE WHEN loan_balance - ? <= 0 THEN 'CLOSED' ELSE loan_status END::loan_status_enum,
+                            date_modified = NOW()
+                        WHERE loan_account_no = ?
+                        """, List.of(principalPayment, principalPayment, loanAccountNumber));
+            }
+
+            if (interestPayment.signum() > 0 || principalPayment.signum() > 0)
+            {
+                // the schedule's interest/principal columns hold what is still owed on the installment
+                DatabaseOperationsHikari.runDbQuery(connection, """
+                        UPDATE loans_schedule
+                        SET interest_amount = interest_amount - ?,
+                            principal_amount = principal_amount - ?,
+                            status = CASE
+                                WHEN interest_amount - ? <= 0 AND principal_amount - ? <= 0 THEN 'PAID'
+                                WHEN status = 'OVERDUE' THEN 'OVERDUE'
+                                ELSE 'PARTIAL'
+                            END::loan_schedule_status_enum,
+                            date_modified = NOW()
+                        WHERE installment_id = ?
+                        """, List.of(interestPayment, principalPayment, interestPayment, principalPayment, installmentId));
             }
         }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-
-        return availableAmount[0];
+        return remaining;
     }
-
-    public static boolean payInterest(String interestAccountNumber, Double interestAmount, String debittingAccountNumber, String transactionReference, String transactionCategory)
-    {
-        HashMap<String, String> debitBankTransaction = new HashMap<>()
-        {{
-            put("transaction_reference", transactionReference);
-            put("account_number", debittingAccountNumber);
-            put("transaction_category", "LOAN_INTEREST");
-            put("debit_amount", String.valueOf(interestAmount));
-            put("credit_amount", String.valueOf(0.00));
-        }};
-        // credit the penaltyaccount
-        HashMap<String, String> creditLoanTransaction = new HashMap<>()
-        {{
-            put("transaction_reference", transactionReference);
-            put("account_number", interestAccountNumber);
-            put("transaction_category", "LOAN_INTEREST");
-            put("debit_amount", String.valueOf(0.00));
-            put("credit_amount", String.valueOf(interestAmount));
-        }};
-        Integer transactionCount = 0;
-        try
-        {
-            String strWriteTransaction = WriteLedger.writeTransaction(debitBankTransaction, creditLoanTransaction);
-            ObjectMapper objectMapper = new ObjectMapper();
-            JsonNode jsonNode = objectMapper.readTree(strWriteTransaction);
-            String writeStatus = jsonNode.get("status").asText();
-            transactionCount = Integer.parseInt(writeStatus.substring(writeStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
-    }
-
-    public static boolean tryUpdateInterest(String installmentId, Double interestPaid)
-    {
-        // String status = (interestBalance > 0) ? "PARTIAL" : "PAID";
-        String status = "PARTIAL";
-        String sql = """
-                UPDATE loans_schedule
-                SET
-                    interest_amount = CASE 
-                            WHEN interest_amount > ? THEN interest_amount - ?
-                            ELSE 0.00
-                        END,
-                    status = ?,
-                    date_modified = NOW()
-                WHERE installment_id = ?
-                """;
-        List<Object> sqlParams = List.of(interestPaid, interestPaid, status, installmentId);
-        Integer transactionCount = 0;
-        try
-        {
-            Map<String, Object> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams).get(1);
-            String queryStatus = String.valueOf(resultMap.get("status"));
-            transactionCount = Integer.parseInt(queryStatus.substring(queryStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
-    }
-
-    public static boolean payPrinciple(String loanAccountNumber, Double principalAmount, String debittingAccountNumber, String transactionReference, String transactionCategory)
-    {
-        HashMap<String, String> debitBankTransaction = new HashMap<>()
-        {{
-            put("transaction_reference", transactionReference);
-            put("account_number", debittingAccountNumber);
-            put("transaction_category", "LOAN_REPAYMENT");
-            put("debit_amount", String.valueOf(principalAmount));
-            put("credit_amount", String.valueOf(0.00));
-        }};
-        HashMap<String, String> creditLoanTransaction = new HashMap<>()
-        {{
-            put("transaction_reference", transactionReference);
-            put("account_number", loanAccountNumber);
-            put("transaction_category", "LOAN_REPAYMENT");
-            put("debit_amount", String.valueOf(0.00));
-            put("credit_amount", String.valueOf(principalAmount));
-        }};
-        Integer transactionCount = 0;
-        try
-        {
-            String strWriteTransaction = WriteLedger.writeTransaction(debitBankTransaction, creditLoanTransaction);
-            ObjectMapper objectMapper = new ObjectMapper();
-            JsonNode jsonNode = objectMapper.readTree(strWriteTransaction);
-            String writeStatus = jsonNode.get("status").asText();
-            transactionCount = Integer.parseInt(writeStatus.substring(writeStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
-    }
-
-    public static boolean tryUpdatePrincipal(String installmentId, Double principalPaid)
-    {
-        String sql = """
-                UPDATE loans_schedule
-                SET
-                    principal_amount = CASE
-                            WHEN principal_amount > ? THEN principal_amount - ?
-                            ELSE 0.00
-                        END,
-                    status = CASE
-                            WHEN principal_amount > ? THEN 'PARTIAL'
-                            ELSE 'PAID'
-                        END,
-                    date_modified = NOW()
-                WHERE installment_id = ?;
-                """;
-        List<Object> sqlParams = List.of(principalPaid, principalPaid, principalPaid, installmentId);
-        Integer transactionCount = 0;
-        try
-        {
-            Map<String, Object> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams).get(1);
-            String queryStatus = String.valueOf(resultMap.get("status"));
-            transactionCount = Integer.parseInt(queryStatus.substring(queryStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
-    }
-
-    public static boolean tryUpdateLoans(String loanAccountNumber, Double utilPrincipalAmount)
-    {
-        String sql = """
-                UPDATE loans
-                SET
-                    loan_balance = CASE
-                        WHEN loan_balance > ? THEN loan_balance - ?
-                        ELSE 0.00
-                    END,
-                    loan_status = CASE 
-                        WHEN loan_balance > ? THEN loan_status 
-                        ELSE 'CLOSED' 
-                    END,
-                    date_modified = NOW()
-                WHERE loan_account_no = ?;
-                """;
-        List<Object> sqlParams = List.of(utilPrincipalAmount, utilPrincipalAmount, loanAccountNumber);
-        Integer transactionCount = 0;
-        try
-        {
-            Map<String, Object> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams).get(1);
-            String queryStatus = String.valueOf(resultMap.get("status"));
-            transactionCount = Integer.parseInt(queryStatus.substring(queryStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
-    }
-
-    public static boolean depositToSavings(String memberNumber, Double extraAmount, String debittingAccountNumber, String transactionReference, String transactionCategory)
-    {
-        String savingsAccountNumber = "";
-        try
-        {
-            savingsAccountNumber = GetAccounts.getAccountNumber(memberNumber, "SAVINGS");
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        HashMap<String, String> debitBankTransaction = new HashMap<>()
-        {{
-            put("transaction_reference", transactionReference);
-            put("account_number", debittingAccountNumber);
-            put("transaction_category", transactionCategory);
-            put("debit_amount", String.valueOf(extraAmount));
-            put("credit_amount", String.valueOf(0.00));
-        }};
-        HashMap<String, String> creditLoanTransaction = new HashMap<>();
-        creditLoanTransaction.put("transaction_reference", transactionReference);
-        creditLoanTransaction.put("account_number", savingsAccountNumber);
-        creditLoanTransaction.put("transaction_category", transactionCategory);
-        creditLoanTransaction.put("debit_amount", String.valueOf(0.00));
-        creditLoanTransaction.put("credit_amount", String.valueOf(extraAmount));
-        Integer transactionCount = 0;
-        try
-        {
-            String strWriteTransaction = WriteLedger.writeTransaction(debitBankTransaction, creditLoanTransaction);
-            ObjectMapper objectMapper = new ObjectMapper();
-            JsonNode jsonNode = objectMapper.readTree(strWriteTransaction);
-            String writeStatus = jsonNode.get("status").asText();
-            transactionCount = Integer.parseInt(writeStatus.substring(writeStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
-    }
-
-    public static boolean isLoanStatusActive(String loanAccountNumber)
-    {
-        String sql = """
-                SELECT loan_status
-                FROM loans
-                WHERE loan_account_no = ?
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        boolean status = false;
-        try
-        {
-            Map<String, Object> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams).get(1);
-            String strStatus = String.valueOf(resultMap.get("status"));
-            status = (strStatus.equalsIgnoreCase("ACTIVE")) ? true : false;
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return status;
-    }
-
 }

@@ -1,5 +1,7 @@
 package com.demosacco.rest_handlers.accounts;
 
+import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
@@ -8,192 +10,117 @@ import java.util.Map;
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
 import com.demosacco.db_handlers.DatabaseResultsProcessors;
 import com.demosacco.rest_handlers.user_access_mgmt.auth.Attachments;
+import com.demosacco.utils.ApiException;
+import com.demosacco.utils.ApiResponse;
 import com.demosacco.utils.EndpointProps;
+import com.demosacco.utils.Validators;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
-import io.undertow.util.Headers;
 
-@EndpointProps (prefixPath = "/get-accounts", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER", "ADMIN_USER"})
+@EndpointProps (prefixPath = "/get-accounts", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER"})
 public class GetAccounts implements HttpHandler
 {
     public void handleRequest(HttpServerExchange httpServerExchange) throws Exception
     {
-        // HashMap<String, String> requestBody = GetRequestBody.getRequestBody(httpServerExchange);
         HashMap<String, String> requestBody = httpServerExchange.getAttachment(Attachments.REQUEST_BODY).requestBody();
-        String response = "";
-        if (requestBody != null && !requestBody.isEmpty())
-        {
-            response = getAccounts(requestBody);
-        }
-        else
-        {
-            response = "{\"status\": \"An error Occurred. Please Try Again\"}";
-        }
-        httpServerExchange.setStatusCode(200);
-        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-        httpServerExchange.getResponseSender().send(response);
+        ApiResponse.sendJson(httpServerExchange, 200, getAccounts(requestBody));
     }
 
     public static String getAccounts(HashMap<String, String> requestBody) throws Exception
     {
-        String response = "";
-        int memberNumber = Integer.parseInt(requestBody.get("member_no"));
+        int memberNumber = Validators.requirePositiveInt(requestBody, "member_no");
         String sql = """
                 SELECT a.member_no, a.account_no, a.account_name, a.account_id, at.account_title, at.account_type, at.account_category, a.available_balance, a.actual_balance, a.date_created
                 FROM accounts a
                 JOIN account_types at ON a.account_id = at.account_id
                 WHERE member_no = ?
+                ORDER BY a.id
                 """;
-        List<Object> sqlParams = List.of(memberNumber);
-        Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-        response = DatabaseResultsProcessors.processResultsToJson(responseMap);
-        return response;
+        Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, List.of(memberNumber));
+        return DatabaseResultsProcessors.processResultsToJson(responseMap);
     }
 
-    public static Map<String, Object> getAccountDetails(String memberNumber, String accountNumber) throws Exception
+    /** The member's account with its type, or null if the account does not exist or belongs to someone else. */
+    public static Map<String, Object> getAccountDetails(Connection connection, int memberNumber, String accountNumber) throws SQLException
     {
-        Map<String, Object> response = new HashMap<>();
         String sql = """
-                SELECT a.member_no, a.account_no, a.account_name, a.account_id, at.account_title, at.account_type, at.account_category, a.available_balance, a.actual_balance, a.date_created
+                SELECT a.member_no, a.account_no, a.account_name, a.account_id, at.account_code, at.account_title, at.account_type, at.account_category, a.available_balance, a.actual_balance, a.date_created
                 FROM accounts a
                 JOIN account_types at ON a.account_id = at.account_id
-                WHERE a.account_no = ? and a.member_no = ?
+                WHERE a.account_no = ? AND a.member_no = ?
                 """;
-        List<Object> sqlParams = List.of(memberNumber, accountNumber);
-        Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-        response = responseMap.get(1);
-        return response;
+        return DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(accountNumber, memberNumber)).get(1);
     }
 
-    public static String getAccountNumber(String memberNumber, String accountType) throws Exception
+    public static Map<String, Object> requireMemberAccount(Connection connection, int memberNumber, String accountNumber) throws SQLException
     {
-        String response = "";
+        Map<String, Object> account = getAccountDetails(connection, memberNumber, accountNumber);
+        if (account == null)
+        {
+            throw new ApiException(404, "Account " + accountNumber + " not found for member " + memberNumber);
+        }
+        return account;
+    }
+
+    /** The member's first account of the given type (e.g. "SAVINGS"), or "" if none. */
+    public static String getAccountNumber(Connection connection, String memberNumber, String accountType) throws SQLException
+    {
         String sql = """
                 SELECT a.account_no
                 FROM accounts a
                 JOIN account_types at ON a.account_id = at.account_id
-                WHERE a.member_no = ? and at.account_type = ?
+                WHERE a.member_no = ?::int AND at.account_type = ?::account_type_enum
                 ORDER BY a.id ASC
                 LIMIT 1;
                 """;
-        List<Object> sqlParams = List.of(memberNumber, accountType);
-        try
-        {
-            Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            if (responseMap != null && !responseMap.isEmpty())
-            {
-                Map<String, Object> result = responseMap.get(1);
-                response = String.valueOf(result.get("account_no"));
-            }
-        }
-        catch (SQLException e)
-        {
-            e.printStackTrace();
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-
-        return response;
+        Map<String, Object> row = DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(memberNumber, accountType)).get(1);
+        return (row == null) ? "" : String.valueOf(row.get("account_no"));
     }
 
-    public static String getBankClearingAccountIncoming()
+    private static String getInternalAccount(Connection connection, String accountType) throws SQLException
     {
-        String response = "";
         String sql = """
                 SELECT a.account_no
                 FROM accounts a
                 JOIN account_types at ON a.account_id = at.account_id
-                WHERE at.account_type = ?::account_type_enum
+                WHERE at.account_type = ?::account_type_enum AND a.member_no IS NULL
+                ORDER BY a.id ASC
+                LIMIT 1
                 """;
-        List<Object> sqlParams = List.of("BANK_LIABILITY");
-        try
+        Map<String, Object> row = DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(accountType)).get(1);
+        if (row == null)
         {
-            Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            response = String.valueOf(responseMap.get(1).get("account_no"));
+            throw new ApiException(500, "Internal account of type " + accountType + " is not set up");
         }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return response;
+        return String.valueOf(row.get("account_no"));
     }
 
-    public static String getBankClearingAccountOutcoming()
+    public static String getBankClearingAccountIncoming(Connection connection) throws SQLException
     {
-        String response = "";
-        String sql = """
-                SELECT a.account_no
-                FROM accounts a
-                JOIN account_types at ON a.account_id = at.account_id
-                WHERE at.account_type = ?
-                """;
-        List<Object> sqlParams = List.of("BANK_ASSET");
-        try
-        {
-            Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            response = String.valueOf(responseMap.get(1).get("account_no"));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return response;
+        return getInternalAccount(connection, "BANK_LIABILITY");
     }
 
-    public static String getExpenseBankAccount()
+    public static String getBankClearingAccountOutgoing(Connection connection) throws SQLException
     {
-        String response = "";
-        String sql = """
-                SELECT a.account_no
-                FROM accounts a
-                JOIN account_types at ON a.account_id = at.account_id
-                WHERE at.account_type = ?
-                """;
-        List<Object> sqlParams = List.of("BANK_EXPENSE");
-        try
-        {
-            Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            response = String.valueOf(responseMap.get(1).get("account_no"));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return response;
+        return getInternalAccount(connection, "BANK_ASSET");
     }
 
-    public static Double getShareCapital(String memberNumber) throws Exception
+    public static String getExpenseBankAccount(Connection connection) throws SQLException
     {
-        Double shareCapital = 0.00;
+        return getInternalAccount(connection, "BANK_EXPENSE");
+    }
+
+    public static BigDecimal getShareCapital(Connection connection, String memberNumber) throws SQLException
+    {
         String sql = """
-                SELECT a.account_balance
+                SELECT COALESCE(SUM(a.available_balance), 0) AS share_capital
                 FROM accounts a
                 JOIN account_types at ON at.account_id = a.account_id
-                WHERE a.member_no = ? AND at.account_type = 'SHARES';
+                WHERE a.member_no = ?::int AND at.account_type = 'SHARES';
                 """;
-        List<Object> sqlParams = List.of(memberNumber);
-        try
-        {
-            Map<Integer, Map<String, Object>> responseMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            Map<String, Object> result;
-            if (responseMap != null && !responseMap.isEmpty())
-            {
-                result = responseMap.get(1);
-                shareCapital = Double.parseDouble(String.valueOf(result.get("account_balance")));
-            }
-        }
-        catch (SQLException e)
-        {
-            e.printStackTrace();
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return shareCapital;
+        Map<String, Object> row = DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(memberNumber)).get(1);
+        return Validators.toMoney(row == null ? null : row.get("share_capital"));
     }
 
 }

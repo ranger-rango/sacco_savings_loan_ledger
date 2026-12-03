@@ -1,5 +1,9 @@
 package com.demosacco.jobs;
 
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -9,334 +13,245 @@ import java.util.Map;
 import java.util.UUID;
 
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
+import com.demosacco.rest_handlers.accounts.CreateAccount;
 import com.demosacco.rest_handlers.accounts.GetAccounts;
 import com.demosacco.rest_handlers.accounts.utils.AccountCodes;
 import com.demosacco.rest_handlers.cbs.WriteLedger;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.demosacco.utils.Validators;
 
+/**
+ * Scheduled job: decides each PENDING loan. Approved loans are disbursed (debit loan account, credit member savings),
+ * get an interest income account and a repayment schedule. Each loan is handled in its own transaction, so a
+ * failure leaves that loan PENDING with nothing half-posted.
+ */
 public class ProcessLoans
 {
+    private static final MathContext MC = MathContext.DECIMAL128;
+
     public static void processLoan()
     {
-        Map<Integer, Map<String, Object>> pendingLoans = getPendingLoans();
-        pendingLoans.entrySet().stream().forEach(entry -> 
+        for (Map<String, Object> loan : getPendingLoans().values())
+        {
+            String loanAccountNumber = String.valueOf(loan.get("loan_account_no"));
+            try
             {
-                Map<String, Object> loan = entry.getValue();
-                String loanAccountNumber = String.valueOf(loan.get("loan_account_no"));
-                HashMap<String, Object> qualificationResult = qualifyingAmount(loan);
-                if (qualificationResult != null && !qualificationResult.isEmpty())
+                DatabaseOperationsHikari.inTransaction(connection ->
                 {
-                    if ((Boolean) qualificationResult.get("is_qualified"))
-                    {
-                        Double qualifiedAmount = Double.parseDouble(String.valueOf(qualificationResult.get("qualified_amount")));
-                        if (disburseLoan(loan, qualifiedAmount))
-                        {
-                            if (createLoanInterestAccount(String.valueOf(loan.get("member_no")), loanAccountNumber))
-                            {
-                                createLoanSchedule(qualifiedAmount, loan);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        rejectLoan(loanAccountNumber);
-                    }
-                }
+                    processSingleLoan(connection, loanAccountNumber);
+                    return null;
+                });
             }
-        );
+            catch (Exception e)
+            {
+                System.out.println("Could not process loan " + loanAccountNumber + ": " + e.getMessage());
+                e.printStackTrace();
+            }
+        }
     }
 
     public static Map<Integer, Map<String, Object>> getPendingLoans()
+    {
+        try
+        {
+            return DatabaseOperationsHikari.runDbQuery(
+                "SELECT loan_account_no FROM loans WHERE loan_status = 'PENDING' ORDER BY id", List.of());
+        }
+        catch (Exception e)
+        {
+            e.printStackTrace();
+            return new HashMap<>();
+        }
+    }
+
+    static void processSingleLoan(Connection connection, String loanAccountNumber) throws SQLException
     {
         String sql = """
                 SELECT ln.member_no, ln.loan_account_no, lp.product_id, ln.loan_amount, ln.loan_term_in_months, lp.repayment_method, lp.interest_rate, lp.term_in_months, lp.minimum_amount, lp.maximum_amount, lp.loan_multiplier_value, lp.loan_multiplier_variable
                 FROM loans ln
                 JOIN loan_products lp ON ln.product_id = lp.product_id
-                WHERE ln.loan_status = 'PENDING';
+                WHERE ln.loan_account_no = ? AND ln.loan_status = 'PENDING'
+                FOR UPDATE OF ln SKIP LOCKED
                 """;
-        List<Object> sqlParams = List.of();
-        try
+        Map<String, Object> loan = DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(loanAccountNumber)).get(1);
+        if (loan == null)
         {
-            return DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
+            return; // already handled, or being handled by another run
         }
-        catch (SQLException e)
+        BigDecimal qualifiedAmount = qualifyingAmount(connection, loan);
+        if (qualifiedAmount.signum() <= 0)
         {
-            e.printStackTrace();
+            rejectLoan(connection, loanAccountNumber);
+            return;
         }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return new HashMap<>();
+        disburseLoan(connection, loan, qualifiedAmount);
+        createLoanInterestAccount(connection, ((Number) loan.get("member_no")).intValue(), loanAccountNumber);
+        createLoanSchedule(connection, qualifiedAmount, loan);
     }
 
-    public static boolean hasRunningLoans(String memberNumber)
+    public static boolean hasRunningLoans(Connection connection, String memberNumber) throws SQLException
     {
-        boolean hasRunninLoans = true;
         String sql = """
-                SELECT COUNT(loan_account_no)
+                SELECT COUNT(loan_account_no) AS count
                 FROM loans
-                WHERE member_no = ? AND loan_status = 'ACTIVE';
+                WHERE member_no = ?::int AND loan_status = 'ACTIVE';
                 """;
-        List<Object> sqlParams = List.of(memberNumber);
-        try
-        {
-            Map<Integer, Map<String, Object>> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            Map<String, Object> result = resultMap.get(1);
-            hasRunninLoans = Integer.parseInt(String.valueOf(result.get("count"))) > 0 ? true : false;
-        }
-        catch (SQLException e)
-        {
-            e.printStackTrace();
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return hasRunninLoans;
+        Map<String, Object> result = DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(memberNumber)).get(1);
+        return ((Number) result.get("count")).longValue() > 0;
     }
 
-    public static HashMap<String, Object> qualifyingAmount(Map<String, Object> loan)
+    /**
+     * The amount to disburse, or zero to reject: the requested amount capped at the product maximum and at
+     * multiplier x share capital; rejected if that comes out below the product minimum or the member has an active loan.
+     */
+    public static BigDecimal qualifyingAmount(Connection connection, Map<String, Object> loan) throws SQLException
     {
-        HashMap<String, Object> qualificationMap = new HashMap<>();
-        double qualifiedAmount = 0.00;
-        if (hasRunningLoans(String.valueOf(loan.get("member_no"))))
+        String memberNumber = String.valueOf(loan.get("member_no"));
+        if (hasRunningLoans(connection, memberNumber))
         {
-            qualificationMap.put("is_qualified", false);
-            qualificationMap.put("qualified_amount", 0.00);
+            return BigDecimal.ZERO;
         }
-        else
+        BigDecimal loanAmount = Validators.toMoney(loan.get("loan_amount"));
+        BigDecimal minimumAmount = Validators.toMoney(loan.get("minimum_amount"));
+        BigDecimal maximumAmount = Validators.toMoney(loan.get("maximum_amount"));
+        BigDecimal loanMultiplierValue = new BigDecimal(String.valueOf(loan.get("loan_multiplier_value")));
+        BigDecimal shareCapital = GetAccounts.getShareCapital(connection, memberNumber);
+        BigDecimal multipliedAmount = loanMultiplierValue.multiply(shareCapital);
+
+        BigDecimal qualifiedAmount = loanAmount.min(maximumAmount).min(multipliedAmount);
+        if (qualifiedAmount.compareTo(minimumAmount) < 0)
         {
-            Double loanAmount = Double.parseDouble(String.valueOf(loan.get("loan_amount")));
-            Double minimumAmount = Double.parseDouble(String.valueOf(loan.get("minimum_amount")));
-            Double maximumAmount = Double.parseDouble(String.valueOf(loan.get("maximum_amount")));
-            Double loanMultiplierValue = Double.parseDouble(String.valueOf(loan.get("loan_multiplier_value")));
-            Double shareCapital = 0.00;
-            try
-            {
-                shareCapital = GetAccounts.getShareCapital(String.valueOf(loan.get("member_no")));
-            }
-            catch (Exception e)
-            {
-                e.printStackTrace();
-            }
-            Double multipliedAmount = loanMultiplierValue * shareCapital;
-
-            if (loanAmount < 0.00)
-            {
-                qualifiedAmount = 0.00;
-            }
-            else if (loanAmount > multipliedAmount)
-            {
-                qualifiedAmount = multipliedAmount;
-            }
-            else if (loanAmount < minimumAmount)
-            {
-                qualifiedAmount = 0.00;
-            }
-            else if (loanAmount > maximumAmount)
-            {
-                qualifiedAmount = maximumAmount;
-            }
-            qualificationMap.put("is_qualified", qualifiedAmount > 0 ? true : false);
-            qualificationMap.put("qualified_amount", qualifiedAmount);
-
+            return BigDecimal.ZERO;
         }
-        return qualificationMap;
+        return qualifiedAmount.setScale(2, RoundingMode.DOWN);
     }
 
-    public static boolean disburseLoan(Map<String, Object> loan, Double qualifyingAmount)
+    public static void disburseLoan(Connection connection, Map<String, Object> loan, BigDecimal qualifiedAmount) throws SQLException
     {
-        try
+        String loanAccountNumber = String.valueOf(loan.get("loan_account_no"));
+        int memberNo = ((Number) loan.get("member_no")).intValue();
+        ensureLoanAccountRow(connection, memberNo, loanAccountNumber);
+
+        String savingsAccount = GetAccounts.getAccountNumber(connection, String.valueOf(memberNo), "SAVINGS");
+        if (savingsAccount.isEmpty())
         {
-            String debittransactionReference = String.valueOf(UUID.randomUUID());
-            String debitaccountNumber = String.valueOf(loan.get("loan_account_no"));
-            String debittransactionCategory = "DISBURSEMENT";
-            String debitdebitAmount = String.valueOf(qualifyingAmount);
-            String debitcreditAmount = String.valueOf(0.00);
-            HashMap<String, String> debitTransaction = new HashMap<>() {{
-                put("transaction_reference", debittransactionReference);
-                put("account_number", debitaccountNumber);
-                put("transaction_category", debittransactionCategory);
-                put("debit_amount", debitdebitAmount);
-                put("credit_amount", debitcreditAmount);
-            }};
-
-            String credittransactionReference = debittransactionReference;
-            String creditaccountNumber = GetAccounts.getAccountNumber(String.valueOf(loan.get("member_no")), "SAVINGS");
-            String credittransactionCategory = "DISBURSEMENT";
-            String creditdebitAmount = String.valueOf(0.00);
-            String creditcreditAmount = String.valueOf(qualifyingAmount);
-            HashMap<String, String> creditTransaction = new HashMap<>() {{
-                put("transaction_reference", credittransactionReference);
-                put("account_number", creditaccountNumber);
-                put("transaction_category", credittransactionCategory);
-                put("debit_amount", creditdebitAmount);
-                put("credit_amount", creditcreditAmount);
-            }};
-            
-            String writeTransaction = WriteLedger.writeTransaction(debitTransaction, creditTransaction);
-            ObjectMapper objectMapper = new ObjectMapper();
-            JsonNode jsonNode = objectMapper.readTree(writeTransaction);
-            String writeStatus = jsonNode.get("status").asText();
-            Integer transactionCount = Integer.parseInt(writeStatus.substring(writeStatus.indexOf(":") + 1));
-
-            return (transactionCount > 0) && tryUpdateLoanAccount(loan, qualifyingAmount);
+            throw new IllegalStateException("Member " + memberNo + " has no savings account to disburse into");
         }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-            return false;
-        }
-    }
+        WriteLedger.writeTransaction(connection, String.valueOf(UUID.randomUUID()), "DISBURSEMENT",
+            loanAccountNumber, savingsAccount, qualifiedAmount);
 
-    public static boolean tryUpdateLoanAccount(Map<String, Object> loan, Double qualifyingAmount)
-    {
-        Integer updateCount = 0;
+        BigDecimal multiplier = new BigDecimal(String.valueOf(loan.get("loan_multiplier_value")));
+        BigDecimal lockedCollateral = qualifiedAmount.divide(multiplier, 2, RoundingMode.HALF_UP);
         String sql = """
                 UPDATE loans
-                SET 
+                SET
                     loan_amount = ?,
                     loan_balance = ?,
                     loan_status = 'ACTIVE',
                     loan_classification = 'PERFORMING',
                     locked_collateral_share_capital = ?,
-                    disbursement_date = ?,
+                    disbursement_date = NOW(),
                     date_modified = NOW()
                 WHERE loan_account_no = ?
                 """;
-        List<Object> sqlParams = List.of(qualifyingAmount, qualifyingAmount, (qualifyingAmount / 3), LocalDate.now(), String.valueOf(loan.get("loan_account_no")));
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            Map<String, Object> resultMap = resultsMap.get(1);
-            String updateStatus = String.valueOf(resultMap.get("status"));
-            updateCount = Integer.parseInt(updateStatus.substring(updateStatus.indexOf(":") + 1));
-        }
-        catch (SQLException e)
-        {
-            e.printStackTrace();
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (updateCount > 0);
+        DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(qualifiedAmount, qualifiedAmount, lockedCollateral, loanAccountNumber));
     }
 
-    public static boolean rejectLoan(String loanAccountNumber)
+    /** Loans applied for before loan accounts were opened in the accounts table need their row created first. */
+    private static void ensureLoanAccountRow(Connection connection, int memberNo, String loanAccountNumber) throws SQLException
     {
-        Integer updateCount = 0;
+        Map<String, Object> row = DatabaseOperationsHikari.runDbQuery(connection,
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE account_no = ?) AS exists_flag", List.of(loanAccountNumber)).get(1);
+        if (!Boolean.TRUE.equals(row.get("exists_flag")))
+        {
+            CreateAccount.insertMemberAccount(connection, memberNo, AccountCodes.LOAN.getCode(), loanAccountNumber);
+        }
+    }
+
+    public static void rejectLoan(Connection connection, String loanAccountNumber) throws SQLException
+    {
         String sql = """
                 UPDATE loans
-                SET 
+                SET
                     loan_status = 'REJECTED',
                     date_modified = NOW()
                 WHERE loan_account_no = ?
                 """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            Map<String, Object> resultMap = resultsMap.get(1);
-            String updateStatus = String.valueOf(resultMap.get("status"));
-            updateCount = Integer.parseInt(updateStatus.substring(updateStatus.indexOf(":") + 1));
-        }
-        catch (SQLException e)
-        {
-            e.printStackTrace();
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (updateCount > 0);
+        DatabaseOperationsHikari.runDbQuery(connection, sql, List.of(loanAccountNumber));
     }
 
-    public static boolean createLoanInterestAccount(String memberNumber, String loanAccountNumber)
+    public static String interestAccountNumber(String loanAccountNumber)
     {
-        String interestAccCode = AccountCodes.INTEREST_ACCOUNT.getCode();
-        String interestAccountNumber = interestAccCode + ":" + loanAccountNumber;
-        int transactionCount = 0;
-        String sql = """
-                INSERT INTO accounts (member_no, account_id, account_no, account_name, available_balance, actual_balance, date_created, date_modified)
-                VALUES (?, 
-                (SELECT account_id FROM account_types WHERE account_code = ?), 
-                ?, 
-                (SELECT CONCAT(first_name, ' ', middle_name, ' ', surname) FROM members WHERE member_no = ?), 
-                0.00,
-                0.00, NOW(), NOW());
-                """;
-        List<Object> sqlParams = List.of(memberNumber, interestAccCode, interestAccountNumber, memberNumber);
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            Map<String, Object> resultMap = resultsMap.get(1);
-            String queryStatus = String.valueOf(resultMap.get("status"));
-            transactionCount = Integer.parseInt(queryStatus.substring(queryStatus.indexOf(":") + 1));
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return (transactionCount > 0);
+        return AccountCodes.INTEREST_ACCOUNT.getCode() + ":" + loanAccountNumber;
     }
 
-    public static void createLoanSchedule(Double qualifiedAmount, Map<String, Object> loan)
+    public static void createLoanInterestAccount(Connection connection, int memberNumber, String loanAccountNumber) throws SQLException
     {
-        Double annualInterestRate = Double.parseDouble(String.valueOf(loan.get("interest_rate")));
-        Integer repaymentPeriod = Integer.parseInt(String.valueOf(loan.get("loan_term_in_months")));
+        CreateAccount.insertMemberAccount(connection, memberNumber, AccountCodes.INTEREST_ACCOUNT.getCode(),
+            interestAccountNumber(loanAccountNumber));
+    }
+
+    public static void createLoanSchedule(Connection connection, BigDecimal qualifiedAmount, Map<String, Object> loan) throws SQLException
+    {
+        BigDecimal annualInterestRate = new BigDecimal(String.valueOf(loan.get("interest_rate")));
+        int repaymentPeriod = ((Number) loan.get("loan_term_in_months")).intValue();
         String loanAccountNumber = String.valueOf(loan.get("loan_account_no"));
-        HashMap<String, Object> loanScheduleMap = calculateScheduleAmountsReducingBalance(qualifiedAmount, annualInterestRate, repaymentPeriod, loanAccountNumber, LocalDate.now());
-        String sql = (String) loanScheduleMap.get("sql");
+        HashMap<String, Object> loanScheduleMap = calculateScheduleAmountsReducingBalance(qualifiedAmount, annualInterestRate,
+            repaymentPeriod, loanAccountNumber, LocalDate.now());
         @SuppressWarnings("unchecked")
         List<Object> sqlParams = (List<Object>) loanScheduleMap.get("sql_params");
-
-        try
-        {
-            DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
+        DatabaseOperationsHikari.runDbQuery(connection, (String) loanScheduleMap.get("sql"), sqlParams);
     }
 
-    public static HashMap<String, Object> calculateScheduleAmountsReducingBalance(Double qualifiedAmount, Double annualInterestRate, Integer repaymentPeriod, String loanAccountNumber, LocalDate disbursementDate)
+    /**
+     * Reducing-balance (amortised) schedule: a fixed monthly installment
+     * EMI = P * r * (1 + r)^n / ((1 + r)^n - 1), r = annual rate / 12 / 100.
+     * Each month's interest is r x outstanding principal; the rest of the installment repays principal.
+     * Amounts are rounded to cents and the last installment absorbs the rounding difference.
+     */
+    public static HashMap<String, Object> calculateScheduleAmountsReducingBalance(BigDecimal qualifiedAmount, BigDecimal annualInterestRate,
+        int repaymentPeriod, String loanAccountNumber, LocalDate disbursementDate)
     {
-        Double principalMonthlyPayment = 0.00;
-        Double periodicInterestRate = annualInterestRate / 12 / 100;
-        Double runningLoanPrincipal = qualifiedAmount;
-        Double monthlyInterest = 0.00;
-        Double monthlyPrincipal = 0.00;
-        LocalDate dueDate = disbursementDate;
+        BigDecimal periodicInterestRate = annualInterestRate.divide(BigDecimal.valueOf(1200), MC);
+        BigDecimal installment;
+        if (periodicInterestRate.signum() == 0)
+        {
+            installment = qualifiedAmount.divide(BigDecimal.valueOf(repaymentPeriod), 2, RoundingMode.HALF_UP);
+        }
+        else
+        {
+            BigDecimal growth = BigDecimal.ONE.add(periodicInterestRate).pow(repaymentPeriod, MC);
+            installment = qualifiedAmount.multiply(periodicInterestRate, MC).multiply(growth, MC)
+                .divide(growth.subtract(BigDecimal.ONE), MC).setScale(2, RoundingMode.HALF_UP);
+        }
 
+        BigDecimal runningLoanPrincipal = qualifiedAmount;
         StringBuilder sql = new StringBuilder();
         sql.append("INSERT INTO loans_schedule (installment_id, loan_account_no, due_date, principal_amount, interest_amount, total_installment, status, date_created, date_modified) VALUES ");
         List<Object> sqlParams = new ArrayList<>();
         for (int i = 0; i < repaymentPeriod; i++)
         {
-            String installmentId = String.valueOf(UUID.randomUUID());
-            dueDate = dueDate.plusMonths(1);
-            principalMonthlyPayment = runningLoanPrincipal * ( (Math.pow((periodicInterestRate * (1 + periodicInterestRate)), repaymentPeriod) ) / (Math.pow((1 + periodicInterestRate), repaymentPeriod) - 1) );
-            monthlyInterest = runningLoanPrincipal * periodicInterestRate;
-            monthlyPrincipal = principalMonthlyPayment - monthlyInterest;
-            sql.append("(?, ?, ?, ?, ?, ?, ?, NOW(), NOW()),");
-            sqlParams.add(installmentId);
+            // offset from the disbursement date each time, so a loan disbursed on the 31st doesn't drift to the 28th
+            LocalDate dueDate = disbursementDate.plusMonths(i + 1);
+            BigDecimal monthlyInterest = runningLoanPrincipal.multiply(periodicInterestRate).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal monthlyPrincipal = (i == repaymentPeriod - 1)
+                ? runningLoanPrincipal
+                : installment.subtract(monthlyInterest).min(runningLoanPrincipal);
+            BigDecimal totalInstallment = monthlyPrincipal.add(monthlyInterest);
+
+            sql.append("(?, ?, ?, ?, ?, ?, 'PENDING', NOW(), NOW()),");
+            sqlParams.add(String.valueOf(UUID.randomUUID()));
             sqlParams.add(loanAccountNumber);
             sqlParams.add(dueDate);
             sqlParams.add(monthlyPrincipal);
             sqlParams.add(monthlyInterest);
-            sqlParams.add(principalMonthlyPayment);
-            sqlParams.add("PENDING");
-            runningLoanPrincipal -= principalMonthlyPayment;
+            sqlParams.add(totalInstallment);
+            runningLoanPrincipal = runningLoanPrincipal.subtract(monthlyPrincipal);
         }
-        String strSql = sql.toString().substring(0, sql.length() - 1).concat(";");
+        String strSql = sql.substring(0, sql.length() - 1).concat(";");
 
-        return new HashMap<>(){{
-            put("sql", strSql);
-            put("sql_params", sqlParams);
-        }};
+        HashMap<String, Object> result = new HashMap<>();
+        result.put("sql", strSql);
+        result.put("sql_params", sqlParams);
+        return result;
     }
 }

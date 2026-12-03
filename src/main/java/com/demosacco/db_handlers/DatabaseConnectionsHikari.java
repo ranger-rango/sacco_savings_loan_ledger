@@ -1,9 +1,6 @@
 package com.demosacco.db_handlers;
 
-import java.io.FileInputStream;
-import java.io.IOException;
-import java.util.Properties;
-
+import com.demosacco.utils.Constants;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
@@ -13,19 +10,18 @@ public class DatabaseConnectionsHikari
 
     static
     {
-        Properties properties = new Properties();
-        try (FileInputStream input = new FileInputStream("config/db.properties"))
-        {
-            properties.load(input);
-        }
-        catch (IOException e)
-        {
-            e.printStackTrace();
-        }
-
-        HikariConfig hikariConfig = new HikariConfig(properties);
+        // Configure Hikari straight from conf.xml instead of writing the password to config/db.properties.
+        HikariConfig hikariConfig = new HikariConfig();
+        hikariConfig.setDataSourceClassName("org.postgresql.ds.PGSimpleDataSource");
+        hikariConfig.addDataSourceProperty("user", Constants.DB_USERNAME.trim());
+        hikariConfig.addDataSourceProperty("password", Constants.DB_PASSWORD);
+        hikariConfig.addDataSourceProperty("databaseName", Constants.DATABASE_NAME.trim());
+        hikariConfig.addDataSourceProperty("serverName", Constants.DB_HOST.trim());
+        hikariConfig.addDataSourceProperty("portNumber", Constants.DB_PORT.trim());
+        // Send java Strings untyped so Postgres can coerce them into enum / numeric / int columns.
+        hikariConfig.addDataSourceProperty("stringType", "unspecified");
+        hikariConfig.setPoolName("SaccoLedgerPool");
         dataSource = new HikariDataSource(hikariConfig);
-        DatabaseWriteConfig.deleteDbProperties();
     }
 
     public static HikariDataSource getDbDataSource()

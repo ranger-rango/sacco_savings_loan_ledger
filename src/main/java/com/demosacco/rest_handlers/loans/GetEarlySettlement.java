@@ -1,162 +1,120 @@
 package com.demosacco.rest_handlers.loans;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
 import com.demosacco.rest_handlers.user_access_mgmt.auth.Attachments;
+import com.demosacco.utils.ApiException;
+import com.demosacco.utils.ApiResponse;
 import com.demosacco.utils.EndpointProps;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.demosacco.utils.Validators;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
-import io.undertow.util.Headers;
 
+/**
+ * Quotes the amount that settles an active loan today:
+ * outstanding penalties + unpaid interest on installments already due + interest accrued since the last due date
+ * (or disbursement) on the outstanding principal, at annual rate / 12 / 30 per day + outstanding principal.
+ */
 @EndpointProps (prefixPath = "/get-early-settlement", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER"})
 public class GetEarlySettlement implements HttpHandler
 {
     public void handleRequest(HttpServerExchange httpServerExchange) throws Exception
     {
-        // HashMap<String, String> requestBody = GetRequestBody.getRequestBody(httpServerExchange);
         HashMap<String, String> requestBody = httpServerExchange.getAttachment(Attachments.REQUEST_BODY).requestBody();
-        String response = "";
-        if (requestBody != null && !requestBody.isEmpty())
-        {
-            String loanAccountNumber = requestBody.get("account_no");
-            response = getEarlySettlement(loanAccountNumber);
-        }
-        else
-        {
-            response = "{\"status\": \"An error Occurred. Please Try Again\"}";
-        }
-        httpServerExchange.setStatusCode(200);
-        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-        httpServerExchange.getResponseSender().send(response);
+        int memberNumber = Validators.requirePositiveInt(requestBody, "member_no");
+        String loanAccountNumber = Validators.requireText(requestBody, "account_no");
+        Map<String, Object> quote = DatabaseOperationsHikari.inTransaction(connection ->
+            getEarlySettlement(connection, memberNumber, loanAccountNumber, LocalDate.now()));
+        ApiResponse.sendJson(httpServerExchange, 200, quote);
     }
 
-    public static String getEarlySettlement(String loanAccountNumber)
+    public static Map<String, Object> getEarlySettlement(Connection connection, int memberNumber, String loanAccountNumber, LocalDate today) throws SQLException
     {
-        // String loanAccountNumber = requestBody.get("account_no");
-        LocalDate dateNow = LocalDate.now();
-        Double remainingPrinciple = getRemainingPrincipal(loanAccountNumber, dateNow);
-        long days = ChronoUnit.DAYS.between(dateNow, getLastPrinciplePaymentDate(loanAccountNumber));
-        Double annualInterest = getAnnualInterest(loanAccountNumber);
-        
-        Double dailyAccruedInterest = calculateDailyInterest(remainingPrinciple, days, annualInterest);
-        Double penaltyAmount = fetchPenaltyAmount(loanAccountNumber);
-        Double totalAmountDue = penaltyAmount + dailyAccruedInterest + remainingPrinciple;
-        HashMap<String, Double> responseMap = new HashMap<>();
-        responseMap.put("early_settlement_total_amount", totalAmountDue);
-        ObjectMapper objectMapper = new ObjectMapper();
+        Map<String, Object> loan = DatabaseOperationsHikari.runDbQuery(connection, """
+                SELECT l.loan_status, l.loan_balance, l.disbursement_date::date AS disbursement_date, lp.interest_rate
+                FROM loans l
+                JOIN loan_products lp ON lp.product_id = l.product_id
+                WHERE l.loan_account_no = ? AND l.member_no = ?
+                """, List.of(loanAccountNumber, memberNumber)).get(1);
+        if (loan == null)
+        {
+            throw new ApiException(404, "Loan " + loanAccountNumber + " not found for member " + memberNumber);
+        }
+        if (!"ACTIVE".equals(String.valueOf(loan.get("loan_status"))))
+        {
+            throw new ApiException(422, "Loan is not active (status " + loan.get("loan_status") + ")");
+        }
+        BigDecimal remainingPrincipal = Validators.toMoney(loan.get("loan_balance"));
+        BigDecimal annualInterest = new BigDecimal(String.valueOf(loan.get("interest_rate")));
 
-        try
+        Map<String, Object> dueInterestRow = DatabaseOperationsHikari.runDbQuery(connection, """
+                SELECT COALESCE(SUM(interest_amount), 0) AS due_interest, MAX(due_date) AS last_due_date
+                FROM loans_schedule
+                WHERE loan_account_no = ? AND due_date <= ?
+                """, List.of(loanAccountNumber, today)).get(1);
+        // interest still owed on installments already due (only unpaid installments have a non-zero balance left)
+        BigDecimal dueInterest = Validators.toMoney(dueInterestRow.get("due_interest"));
+        LocalDate accrualStart = toLocalDate(dueInterestRow.get("last_due_date"));
+        if (accrualStart == null)
         {
-            return objectMapper.writeValueAsString(responseMap);
+            accrualStart = toLocalDate(loan.get("disbursement_date"));
         }
-        catch (JsonProcessingException e)
-        {
-            e.printStackTrace();
-            return "";
-        }
+        long days = (accrualStart == null) ? 0 : Math.max(0, ChronoUnit.DAYS.between(accrualStart, today));
+        BigDecimal accruedInterest = calculateDailyInterest(remainingPrincipal, days, annualInterest);
+        BigDecimal penaltyAmount = fetchPenaltyAmount(connection, loanAccountNumber);
+        BigDecimal totalAmountDue = penaltyAmount.add(dueInterest).add(accruedInterest).add(remainingPrincipal);
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("loan_account_no", loanAccountNumber);
+        response.put("as_of_date", today.toString());
+        response.put("outstanding_principal", remainingPrincipal);
+        response.put("due_interest", dueInterest);
+        response.put("accrued_interest", accruedInterest);
+        response.put("accrued_interest_days", days);
+        response.put("penalties", penaltyAmount);
+        response.put("early_settlement_total_amount", totalAmountDue);
+        return response;
     }
 
-    public static Double getRemainingPrincipal(String loanAccountNumber, LocalDate dateNow)
+    private static LocalDate toLocalDate(Object value)
     {
-        String sql = """
-                SELECT ln.loan_amount - SUM(gl.debit_amount - gl.credit_amount) AS remaining_principle
-                FROM loans ln
-                JOIN general_ledger gl ON ln.loan_account_no = gl.account_no
-                WHERE gl.account_no = ? AND gl.transaction_category = 'LOAN_REPAYMENT' AND gl.date_created <= ?
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber, dateNow);
-        Double remainingPrinciple = 0.00;
-        try
+        if (value instanceof java.sql.Date date)
         {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            remainingPrinciple = (Double) resultsMap.get(1).get("remaining_principle");
+            return date.toLocalDate();
         }
-        catch (Exception e)
+        if (value instanceof LocalDate localDate)
         {
-            e.printStackTrace();
+            return localDate;
         }
-        return remainingPrinciple;
+        return (value == null) ? null : LocalDate.parse(String.valueOf(value).substring(0, 10));
     }
 
-    public static Double calculateDailyInterest(Double remainingPrinciple, long days, Double annualInterest)
+    public static BigDecimal calculateDailyInterest(BigDecimal remainingPrinciple, long days, BigDecimal annualInterest)
     {
-        Double dailyInterestRate = annualInterest / 12 / 100 / 30;
-        return remainingPrinciple * dailyInterestRate * days;
+        // 30/360 convention: annual rate / 12 months / 30 days
+        return remainingPrinciple.multiply(annualInterest).multiply(BigDecimal.valueOf(days))
+            .divide(BigDecimal.valueOf(100L * 12 * 30), 2, RoundingMode.HALF_UP);
     }
 
-    public static LocalDate getLastPrinciplePaymentDate(String loanAccountNumber)
+    public static BigDecimal fetchPenaltyAmount(Connection connection, String loanAccountNumber) throws SQLException
     {
-        String sql = """
-                SELECT date_created
-                FROM general_ledger
-                WHERE account_no = ?
-                ORDER BY date_created DESC
-                LIMIT 1;
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        LocalDate lastPrincipalDate = null;
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            lastPrincipalDate = (LocalDate) resultsMap.get(1).get("date_created");
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return lastPrincipalDate;
-    }
-
-    public static Double getAnnualInterest(String loanAccountNumber)
-    {
-        String sql = """
-                SELECT lp.interest_rate
-                FROM loan_products lp
-                JOIN loans l ON lp.product_id = l.product_id
-                WHERE l.loan_account_number = ?
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        Double annualInterest = 0.00;
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            annualInterest = (Double) resultsMap.get(1).get("interest_rate");
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return annualInterest;
-    }
-
-    public static Double fetchPenaltyAmount(String loanAccountNumber)
-    {
-        String sql = """
+        Map<String, Object> row = DatabaseOperationsHikari.runDbQuery(connection, """
                 SELECT COALESCE(SUM(p.amount), 0) AS penalty_amount
                 FROM penalties p
                 JOIN loans_schedule ls ON ls.installment_id = p.installment_id
-                WHERE p.status = 'PENDING' OR p.status = 'PARTIAL';
-                """;
-        List<Object> sqlParams = List.of(loanAccountNumber);
-        Double penaltyAmount = 0.00;
-        try
-        {
-            Map<Integer, Map<String, Object>> resultsMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            penaltyAmount = (Double) resultsMap.get(1).get("penalty_amount");
-        }
-        catch (Exception e)
-        {
-            e.printStackTrace();
-        }
-        return penaltyAmount;
+                WHERE ls.loan_account_no = ? AND p.status IN ('PENDING', 'PARTIAL')
+                """, List.of(loanAccountNumber)).get(1);
+        return Validators.toMoney(row.get("penalty_amount"));
     }
-
 }

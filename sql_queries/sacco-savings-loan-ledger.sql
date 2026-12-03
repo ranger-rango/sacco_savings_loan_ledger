@@ -198,7 +198,9 @@ ALTER TABLE "roles" ADD CONSTRAINT "roles_role_title_unique" UNIQUE("role_title"
 
 -- Foreign Keys
 ALTER TABLE "general_ledger" ADD CONSTRAINT "general_ledger_account_no_foreign" FOREIGN KEY("account_no") REFERENCES "accounts"("account_no");
-ALTER TABLE "general_ledger" ADD CONSTRAINT "general_ledger_loan_account_no_foreign" FOREIGN KEY("account_no") REFERENCES "loans"("loan_account_no");
+-- loan accounts are also opened in "accounts", so the FK above covers them (see migrations/001)
+CREATE INDEX "general_ledger_transaction_reference_idx" ON "general_ledger" ("transaction_reference");
+CREATE INDEX "general_ledger_account_no_idx" ON "general_ledger" ("account_no");
 ALTER TABLE "penalties" ADD CONSTRAINT "penalties_installment_id_foreign" FOREIGN KEY("installment_id") REFERENCES "loans_schedule"("installment_id");
 ALTER TABLE "loans" ADD CONSTRAINT "loans_product_id_foreign" FOREIGN KEY("product_id") REFERENCES "loan_products"("product_id");
 ALTER TABLE "accounts" ADD CONSTRAINT "accounts_account_id_foreign" FOREIGN KEY("account_id") REFERENCES "account_types"("account_id");

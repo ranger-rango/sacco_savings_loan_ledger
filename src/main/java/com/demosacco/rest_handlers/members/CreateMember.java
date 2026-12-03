@@ -1,74 +1,89 @@
 package com.demosacco.rest_handlers.members;
 
+import java.sql.SQLException;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
-import com.demosacco.db_handlers.DatabaseResultsProcessors;
 import com.demosacco.rest_handlers.accounts.CreateAccount;
 import com.demosacco.rest_handlers.user_access_mgmt.auth.Attachments;
+import com.demosacco.utils.ApiException;
+import com.demosacco.utils.ApiResponse;
 import com.demosacco.utils.EndpointProps;
+import com.demosacco.utils.Validators;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
-import io.undertow.util.Headers;
 
 @EndpointProps (prefixPath = "/create-member", templatePath = "", httpMethod = "POST", allowedRoles = {"USER"})
 public class CreateMember implements HttpHandler
 {
+    private static final String NAME_PATTERN = "^[A-Za-z][A-Za-z'-]*(?:\\s[A-Za-z][A-Za-z'-]*)*$";
+
     @Override
     public void handleRequest(HttpServerExchange httpServerExchange) throws Exception
     {
-        // HashMap<String, String> requestBody = GetRequestBody.getRequestBody(httpServerExchange);
         HashMap<String, String> requestBody = httpServerExchange.getAttachment(Attachments.REQUEST_BODY).requestBody();
-        String response = "";
-        if (requestBody != null && !requestBody.isEmpty())
-        {
-            response = createMember(requestBody);
-        }
-        else
-        {
-            response = "{\"status\": \"An error Occurred. Please Try Again\"}";
-        }
-        httpServerExchange.setStatusCode(200);
-        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-        httpServerExchange.getResponseSender().send(response);
+        ApiResponse.sendJson(httpServerExchange, 200, createMember(requestBody));
     }
 
-    public static String createMember(HashMap<String, String> requestBody) throws Exception
+    public static Map<String, Object> createMember(HashMap<String, String> requestBody) throws Exception
     {
-        String response = "";
-        String defaultAccountsResponse = "";
-        String nationalID = requestBody.get("national_id");
-        String emailAddress = requestBody.get("email_address");
-        String phoneNumber = requestBody.get("phone_number");
-        String firstName = requestBody.get("first_name");
-        String middleName = requestBody.get("middle_name");
-        String surname = requestBody.get("surname");
-        HashMap<String, String> responseMap = new HashMap<>();
-        if (
-            nationalID.matches("\\d{8}") &&
-            emailAddress.matches("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,6}$") &&
-            phoneNumber.matches("^(?:254)[17]\\d{8}$") &&
-            firstName.matches("^[a-zA-Z]*(?:\\s[A-Z][a-zA-Z]*)*$") &&
-            middleName.matches("^[a-zA-Z]*(?:\\s[A-Z][a-zA-Z]*)*$") &&
-            surname.matches("^[a-zA-Z]*(?:\\s[A-Z][a-zA-Z]*)*$")
-        )
+        String nationalID = Validators.requireText(requestBody, "national_id");
+        String emailAddress = Validators.requireText(requestBody, "email_address").toLowerCase();
+        String phoneNumber = Validators.requireText(requestBody, "phone_number");
+        String firstName = Validators.requireText(requestBody, "first_name");
+        String middleName = requestBody.getOrDefault("middle_name", "").trim();
+        String surname = Validators.requireText(requestBody, "surname");
+
+        if (!nationalID.matches("\\d{8}"))
+        {
+            throw new ApiException(400, "national_id must be 8 digits");
+        }
+        if (!emailAddress.matches("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,6}$"))
+        {
+            throw new ApiException(400, "email_address is not valid");
+        }
+        if (!phoneNumber.matches("^(?:254)[17]\\d{8}$"))
+        {
+            throw new ApiException(400, "phone_number must look like 2547XXXXXXXX or 2541XXXXXXXX");
+        }
+        if (!firstName.matches(NAME_PATTERN) || !surname.matches(NAME_PATTERN)
+            || (!middleName.isEmpty() && !middleName.matches(NAME_PATTERN)))
+        {
+            throw new ApiException(400, "Names may only contain letters, spaces, apostrophes and hyphens");
+        }
+
+        return DatabaseOperationsHikari.inTransaction(connection ->
         {
             String sql = """
                     INSERT INTO members (national_id, email_address, phone_number, first_name, middle_name, surname, date_created, date_modified)
                     VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())
+                    RETURNING member_no
                     """;
-            List<Object> sqlParams = List.of(nationalID, emailAddress, phoneNumber, firstName, middleName, surname);
-            Map<Integer, Map<String, Object>> resultMap = DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
-            response = DatabaseResultsProcessors.processResultsToJson(resultMap);
+            Map<String, Object> row;
+            try
+            {
+                row = DatabaseOperationsHikari.runDbQuery(connection, sql,
+                    List.of(nationalID, emailAddress, phoneNumber, firstName, middleName, surname)).get(1);
+            }
+            catch (SQLException e)
+            {
+                if ("23505".equals(e.getSQLState()))
+                {
+                    throw new ApiException(409, "A member with this national ID, email or phone number already exists");
+                }
+                throw e;
+            }
+            int memberNo = ((Number) row.get("member_no")).intValue();
 
-            defaultAccountsResponse = CreateAccount.createDefaultAccounts(phoneNumber);
-            responseMap.put("create_member_response", response);
-            responseMap.put("create_default_accounts_response", defaultAccountsResponse);
-        }
-        response = responseMap.toString();
-        return response;
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("status", "SUCCESS");
+            response.put("member_no", memberNo);
+            response.putAll(CreateAccount.createDefaultAccounts(connection, memberNo));
+            return response;
+        });
     }
 }

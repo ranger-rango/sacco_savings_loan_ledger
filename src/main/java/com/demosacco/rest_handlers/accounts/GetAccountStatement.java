@@ -1,123 +1,138 @@
 package com.demosacco.rest_handlers.accounts;
 
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import com.demosacco.db_handlers.DatabaseOperationsHikari;
 import com.demosacco.rest_handlers.user_access_mgmt.auth.Attachments;
+import com.demosacco.utils.ApiException;
 import com.demosacco.utils.EndpointProps;
+import com.demosacco.utils.Validators;
 import com.itextpdf.html2pdf.HtmlConverter;
 
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
 
+/**
+ * PDF statement of one member account up to and including "as_of_date" (yyyy/MM/dd or yyyy-MM-dd; default today),
+ * with a running balance per ledger entry.
+ */
 @EndpointProps (prefixPath = "/get-account-statement", templatePath = "", httpMethod = "POST", allowedRoles = {"MEMBER", "USER"})
 public class GetAccountStatement implements HttpHandler
 {
     public void handleRequest(HttpServerExchange httpServerExchange) throws Exception
     {
-        // HashMap<String, String> requestBody = GetRequestBody.getRequestBody(httpServerExchange);
         HashMap<String, String> requestBody = httpServerExchange.getAttachment(Attachments.REQUEST_BODY).requestBody();
-        String response = "";
-        if (requestBody != null && !requestBody.isEmpty())
-        {
-            String statementHtmlContent = generateStatementHtmlContent(fetchAccountStatement(requestBody));
-            // generate pdf 
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            HtmlConverter.convertToPdf(statementHtmlContent, baos);
-            byte[] pdfBytes = baos.toByteArray();
-            httpServerExchange.setStatusCode(200);
-            httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/pdf");
-            httpServerExchange.getResponseHeaders().put(Headers.CONTENT_DISPOSITION, "inline; filename=\"account_statement.pdf\"");
-            httpServerExchange.getResponseSender().send(ByteBuffer.wrap(pdfBytes));
-        }
-        else
-        {
-            response = "{\"status\": \"An error Occurred. Please Try Again\"}";
-            httpServerExchange.setStatusCode(200);
-            httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
-            httpServerExchange.getResponseSender().send(response);
-        }
+        LocalDate dateAsOf = parseAsOfDate(requestBody.get("as_of_date"));
+        Map<Integer, Map<String, Object>> records = fetchAccountStatement(requestBody, dateAsOf);
+        String statementHtmlContent = generateStatementHtmlContent(records, dateAsOf);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        HtmlConverter.convertToPdf(statementHtmlContent, baos);
+        httpServerExchange.setStatusCode(200);
+        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/pdf");
+        httpServerExchange.getResponseHeaders().put(Headers.CONTENT_DISPOSITION, "inline; filename=\"account_statement.pdf\"");
+        httpServerExchange.getResponseSender().send(ByteBuffer.wrap(baos.toByteArray()));
     }
 
-    public static Map<Integer, Map<String, Object>> fetchAccountStatement(HashMap<String, String> requestBody)
+    static LocalDate parseAsOfDate(String strDateAsOf)
     {
-        String accountNumber = requestBody.get("account_no");
-        String memberNumber = requestBody.get("member_no");
-        DateTimeFormatter dateFormatter = DateTimeFormatter.ofPattern("yyyy/mm/dd");
-        String strDateAsof = requestBody.get("as_of_date");
-        LocalDate dateAsOf = LocalDate.parse(strDateAsof, dateFormatter);
-        String sql = """
-                SELECT CONCAT(m.first_name, ' ', m.middle_name, ' ', m.surname) AS member_name, a.member_no gl.transaction_reference, gl.account_no, gl.transaction_category, gl.debit_amount AS pesa_out, gl.credit AS pesa_in, a.available_balance, a.account_name, gl.date_created, 
-                SUM(
-                        CASE 
-                            WHEN at.account_category IN ('LIABILITY', 'EQUITY', 'REVENUE') THEN gl.credit_amount - gl.debit_amount
-                            ELSE gl.debit_amount - gl.credit_amount
-                        END
-                    ) AS gl_available_balance
-                FROM general_ledger gl
-                JOIN accounts a ON gl.account_no = a.account_no
-                JOIN account_types at ON at.account_id = a.account_id
-                WHERE a.account_no = ? AND a.member_no = ? AND gl.date_created <= ?
-                """;
-        List<Object> sqlParams = List.of(accountNumber, memberNumber, dateAsOf);
-        try
+        if (strDateAsOf == null || strDateAsOf.isBlank())
         {
-            return DatabaseOperationsHikari.runDbQuery(sql, sqlParams);
+            return LocalDate.now();
         }
-        catch (Exception e)
+        for (String pattern : List.of("yyyy/MM/dd", "yyyy-MM-dd"))
         {
-            e.printStackTrace();
-        }
-        return new HashMap<>();
-    }
-
-    public static String generateStatementHtmlContent(Map<Integer, Map<String, Object>> accountStatementRecords)
-    {
-        Path filePath = Path.of("pdf_templates/account-statement.html");
-        String accStmtHtmlString = "";
-        StringBuilder htmlTableData = new StringBuilder();
-        try
-        {
-            accStmtHtmlString = Files.readString(filePath);
-            String[] headerDetails = new String[3];
-            boolean[] isInitialised = { false };
-            accountStatementRecords.forEach((key, value) -> 
+            try
             {
-                if (!isInitialised[0])
-                {
-                    headerDetails[0] = String.valueOf(value.get("member_name"));
-                    headerDetails[1] = String.valueOf(value.get("member_no"));
-                    Double accountsAccountBalance = (Double) value.get("available_balance");
-                    Double glAccountBalance = (Double) value.get("gl_available_balance");
-                    headerDetails[2] = (accountsAccountBalance.equals(glAccountBalance)) ? String.valueOf(glAccountBalance) : "ERROR";
-                    isInitialised[0] = true;
-                }
-                htmlTableData.append("<tr>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("transaction_reference"))).append("</td>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("account_no"))).append("</td>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("account_name"))).append("</td>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("transaction_category"))).append("</td>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("pesa_out"))).append("</td>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("pesa_in"))).append("</td>");
-                htmlTableData.append("<td>").append(String.valueOf(value.get("date_created"))).append("</td>");
-                htmlTableData.append("</tr>");
+                return LocalDate.parse(strDateAsOf.trim(), DateTimeFormatter.ofPattern(pattern));
+            }
+            catch (DateTimeParseException ignored)
+            {
+                // try the next pattern
+            }
+        }
+        throw new ApiException(400, "as_of_date must be yyyy/MM/dd or yyyy-MM-dd");
+    }
 
-            });
-            return String.format(accStmtHtmlString, headerDetails[0], headerDetails[1], headerDetails[2], htmlTableData.toString());
-        }
-        catch (Exception e)
+    public static Map<Integer, Map<String, Object>> fetchAccountStatement(HashMap<String, String> requestBody, LocalDate dateAsOf) throws Exception
+    {
+        int memberNumber = Validators.requirePositiveInt(requestBody, "member_no");
+        String accountNumber = Validators.requireText(requestBody, "account_no");
+        String sql = """
+                SELECT CONCAT_WS(' ', m.first_name, NULLIF(m.middle_name, ''), m.surname) AS member_name, a.member_no, a.account_name,
+                    a.available_balance, gl.transaction_reference, a.account_no, gl.transaction_category,
+                    gl.debit_amount AS pesa_out, gl.credit_amount AS pesa_in, gl.date_created,
+                    SUM(
+                        CASE
+                            WHEN at.account_category IN ('ASSET', 'EXPENSE') THEN gl.debit_amount - gl.credit_amount
+                            ELSE gl.credit_amount - gl.debit_amount
+                        END
+                    ) OVER (ORDER BY gl.date_created, gl.id) AS running_balance
+                FROM accounts a
+                JOIN account_types at ON at.account_id = a.account_id
+                JOIN members m ON m.member_no = a.member_no
+                LEFT JOIN general_ledger gl ON gl.account_no = a.account_no AND gl.date_created < (?::date + 1)
+                WHERE a.account_no = ? AND a.member_no = ?
+                ORDER BY gl.date_created, gl.id
+                """;
+        Map<Integer, Map<String, Object>> records = DatabaseOperationsHikari.runDbQuery(sql, List.of(dateAsOf, accountNumber, memberNumber));
+        if (records.isEmpty())
         {
-            e.printStackTrace();
+            throw new ApiException(404, "Account " + accountNumber + " not found for member " + memberNumber);
         }
-        return accStmtHtmlString;
+        return records;
+    }
+
+    private static String escape(Object value)
+    {
+        return String.valueOf(value == null ? "" : value)
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+    }
+
+    public static String generateStatementHtmlContent(Map<Integer, Map<String, Object>> accountStatementRecords, LocalDate dateAsOf) throws Exception
+    {
+        String accStmtHtmlString = Files.readString(Path.of("pdf_templates/account-statement.html"));
+        StringBuilder htmlTableData = new StringBuilder();
+        Map<String, Object> first = accountStatementRecords.get(1);
+        BigDecimal ledgerBalance = BigDecimal.ZERO.setScale(2);
+        for (int i = 1; i <= accountStatementRecords.size(); i++)
+        {
+            Map<String, Object> value = accountStatementRecords.get(i);
+            if (value.get("transaction_reference") == null)
+            {
+                continue; // account with no ledger entries yet
+            }
+            ledgerBalance = Validators.toMoney(value.get("running_balance"));
+            htmlTableData.append("<tr>");
+            htmlTableData.append("<td>").append(escape(value.get("transaction_reference"))).append("</td>");
+            htmlTableData.append("<td>").append(escape(value.get("account_no"))).append("</td>");
+            htmlTableData.append("<td>").append(escape(value.get("account_name"))).append("</td>");
+            htmlTableData.append("<td>").append(escape(value.get("transaction_category"))).append("</td>");
+            htmlTableData.append("<td>").append(escape(Validators.toMoney(value.get("pesa_out")))).append("</td>");
+            htmlTableData.append("<td>").append(escape(Validators.toMoney(value.get("pesa_in")))).append("</td>");
+            htmlTableData.append("<td>").append(escape(value.get("date_created"))).append("</td>");
+            htmlTableData.append("</tr>");
+        }
+        String balance = ledgerBalance.toPlainString();
+        if (!dateAsOf.isBefore(LocalDate.now()))
+        {
+            // the statement runs to today, so the account's stored balance must agree with the ledger
+            BigDecimal accountBalance = Validators.toMoney(first.get("available_balance"));
+            if (accountBalance.compareTo(ledgerBalance) != 0)
+            {
+                balance = "MISMATCH (account: " + accountBalance.toPlainString() + ", ledger: " + ledgerBalance.toPlainString() + ")";
+            }
+        }
+        return String.format(accStmtHtmlString, escape(first.get("member_name")), escape(first.get("member_no")), escape(balance), htmlTableData);
     }
 }
